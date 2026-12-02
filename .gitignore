@@ -1,0 +1,13 @@
+# Local agent settings and project notes
+.agent/
+.agents/
+.claude/
+.codex/
+.cursor/
+.github/agents/
+*.[mM][dD]
+!README.md
+
+# Local relay fixtures and downloaded development dependency
+/relay_test/
+/fabric-language-kotlin-*.jar

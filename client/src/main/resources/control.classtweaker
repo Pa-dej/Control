@@ -1,0 +1,22 @@
+classTweaker v1 official
+
+accessible class net/minecraft/client/multiplayer/ClientChunkCache$Storage
+accessible field net/minecraft/client/multiplayer/ClientChunkCache storage Lnet/minecraft/client/multiplayer/ClientChunkCache$Storage;
+accessible field net/minecraft/client/multiplayer/ClientChunkCache$Storage chunks Ljava/util/concurrent/atomic/AtomicReferenceArray;
+
+accessible class net/minecraft/client/ClientClockManager$ClockInstance
+accessible field net/minecraft/client/ClientClockManager clocks Ljava/util/Map;
+accessible field net/minecraft/client/ClientClockManager$ClockInstance totalTicks J
+accessible field net/minecraft/client/ClientClockManager$ClockInstance partialTick F
+accessible field net/minecraft/client/ClientClockManager$ClockInstance rate F
+accessible class net/minecraft/network/protocol/game/ClientboundTrackedWaypointPacket$Operation
+
+accessible field net/minecraft/world/entity/Avatar DATA_PLAYER_MODE_CUSTOMISATION Lnet/minecraft/network/syncher/EntityDataAccessor;
+accessible field net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket entries Ljava/util/List;
+mutable field net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket entries Ljava/util/List;
+accessible field net/minecraft/client/gui/components/BossHealthOverlay events Ljava/util/Map;
+mutable field net/minecraft/client/gui/components/BossHealthOverlay events Ljava/util/Map;
+accessible field net/minecraft/network/protocol/game/ClientboundBossEventPacket id Ljava/util/UUID;
+accessible field net/minecraft/network/protocol/game/ClientboundBossEventPacket operation Lnet/minecraft/network/protocol/game/ClientboundBossEventPacket$Operation;
+accessible class net/minecraft/network/protocol/game/ClientboundBossEventPacket$Operation
+accessible class net/minecraft/network/protocol/game/ClientboundBossEventPacket$OperationType

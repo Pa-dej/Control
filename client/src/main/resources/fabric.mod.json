@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "control",
+  "version": "${version}",
+  "name": "Control",
+  "environment": "client",
+  "accessWidener": "control.classtweaker",
+  "mixins": ["control.client.mixins.json"],
+  "entrypoints": {
+    "client": [
+      {
+        "adapter": "kotlin",
+        "value": "me.padej.control.ControlClient"
+      }
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${loaderVersion}",
+    "fabric-language-kotlin": ">=${fabricKotlinVersion}",
+    "fabric-api": ">=${fabricApiVersion}",
+    "minecraft": "${minecraftVersion}",
+    "java": ">=25"
+  }
+}
