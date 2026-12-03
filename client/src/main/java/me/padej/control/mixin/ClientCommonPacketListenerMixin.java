@@ -35,7 +35,7 @@ abstract class ClientCommonPacketListenerMixin {
 
     @Inject(method = "onDisconnect", at = @At("HEAD"), cancellable = true)
     private void control$disconnect(DisconnectionDetails details, CallbackInfo ci) {
-        if (ControlClient.mirrorDisconnected(this)) {
+        if (ControlClient.mirrorDisconnected(this, details.reason())) {
             ci.cancel();
         }
     }

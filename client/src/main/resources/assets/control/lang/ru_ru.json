@@ -25,6 +25,8 @@
   "control.session.original_world": "исходный мир управляющего игрока требует внимания",
   "control.session.target_left": "управляемый игрок вышел из мира Minecraft",
   "control.session.session_timeout": "истекло время ожидания сессии",
+  "control.session.network_paused": "Управление приостановлено до восстановления связи",
+  "control.session.network_resumed": "Управление восстановлено",
   "control.session.request_declined": "Запрос управления отклонён",
   "control.session.peer_queue_full": "второй игрок не успевает получать пакеты",
   "control.pack.title": "Ресурспак сервера управляемого игрока",

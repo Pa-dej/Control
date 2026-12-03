@@ -4,6 +4,7 @@
   "compatibilityLevel": "JAVA_25",
   "client": [
     "AbstractBoatMixin",
+    "AbstractContainerScreenMixin",
     "CameraMixin",
     "ChatComponentMixin",
     "ChatListenerMixin",
@@ -14,6 +15,7 @@
     "ClientPacketListenerMixin",
     "ClientWaypointManagerAccess",
     "ConnectionMixin",
+    "CreativeModeInventoryScreenMixin",
     "ItemInHandRendererMixin",
     "KeyboardHandlerMixin",
     "LevelExtractorMixin",
@@ -27,7 +29,9 @@
     "OptionsAccess",
     "PacketProcessorMixin",
     "ParticleEngineMixin",
+    "ScreenMixin",
     "ServerPackManagerMixin",
+    "ShulkerBoxBlockEntityMixin",
     "SkinCustomizationScreenMixin",
     "SoundManagerMixin"
   ],

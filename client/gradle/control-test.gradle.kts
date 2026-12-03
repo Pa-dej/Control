@@ -11,10 +11,47 @@ import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import org.gradle.api.tasks.options.Option
+
+abstract class RunControlTest : DefaultTask() {
+    @get:Internal
+    var testUsernames = listOf("Steve", "Alex")
+        private set
+
+    @Option(option = "args", description = "Sets test usernames with --username1=<name> --username2=<name>.")
+    fun setTestArguments(arguments: String) {
+        val usernames = mutableMapOf<String, String>()
+        val validUsername = Regex("[A-Za-z0-9_]{1,16}")
+        for (argument in arguments.split(Regex("\\s+")).filter(String::isNotEmpty)) {
+            val option = argument.substringBefore('=')
+            val name = argument.substringAfter('=', "")
+            if (option != "--username1" && option != "--username2") {
+                throw GradleException("Unknown runtest argument '$option'. Use --username1=<name> or --username2=<name>.")
+            }
+            if (!validUsername.matches(name)) {
+                throw GradleException("$option must contain 1–16 characters using letters, digits or underscores.")
+            }
+            if (usernames.put(option, name) != null) {
+                throw GradleException("$option can be specified only once.")
+            }
+        }
+        val first = usernames["--username1"] ?: "Steve"
+        val second = usernames["--username2"] ?: "Alex"
+        if (first.equals(second, ignoreCase = true)) {
+            throw GradleException("runtest requires two different usernames.")
+        }
+        testUsernames = listOf(first, second)
+    }
+}
 
 private data class TestPlayer(val name: String) {
     val uuid: UUID = UUID.nameUUIDFromBytes("OfflinePlayer:$name".toByteArray(Charsets.UTF_8))
     val token = "${UUID.randomUUID()}${UUID.randomUUID()}"
+    val directoryName = when (val lower = name.lowercase()) {
+        "steve", "alex" -> lower
+        else -> "player-$lower"
+    }
+    val logName = if (directoryName == name.lowercase()) name else directoryName
 }
 
 private data class TestProcess(val name: String, val process: Process, val log: File)
@@ -100,9 +137,9 @@ val buildControlTestRelay by tasks.registering(Exec::class) {
     commandLine("cargo", "build", "--locked", "--target-dir", cargoTarget.get().asFile.absolutePath)
 }
 
-tasks.register("runtest") {
+tasks.register<RunControlTest>("runtest") {
     group = "fabric"
-    description = "Runs Minecraft as Steve and Alex with a local Control relay."
+    description = "Runs two Minecraft clients with a local Control relay."
     dependsOn("classes", "configureClientLaunch", buildControlTestRelay)
     notCompatibleWithConfigurationCache("Uses the Loom runClient configuration to launch and supervise local processes")
 
@@ -112,7 +149,7 @@ tasks.register("runtest") {
         FileChannel.open(lockFile.toPath(), CREATE, WRITE).use { channel ->
             val lock = channel.tryLock() ?: throw GradleException("A Control test is already running in $root")
             lock.use {
-                val players = listOf(TestPlayer("Steve"), TestPlayer("Alex"))
+                val players = testUsernames.map(::TestPlayer)
                 val accounts = root.resolve("accounts.json")
                 accounts.writeText(players.joinToString(",\n", "{\n", "\n}\n") {
                     "  \"${it.uuid}\": {\"name\": \"${it.name}\", \"token\": \"${it.token}\"}"
@@ -122,8 +159,8 @@ tasks.register("runtest") {
                 val shutdown = Thread({ stopTestProcesses(children) }, "control-test-shutdown")
                 val runtime = Runtime.getRuntime()
                 runtime.addShutdownHook(shutdown)
-                fun start(name: String, builder: ProcessBuilder): TestProcess {
-                    val log = root.resolve("$name.log")
+                fun start(name: String, builder: ProcessBuilder, logName: String = name): TestProcess {
+                    val log = root.resolve("$logName.log")
                     val child = TestProcess(name, builder.redirectErrorStream(true).redirectOutput(log).start(), log)
                     children.add(child)
                     return child
@@ -146,16 +183,16 @@ tasks.register("runtest") {
                         listOf("-classpath", launch.classpath.asPath, launch.mainClass.get()) + launch.args.orEmpty()
                     val options = runOptions.takeIf { it.isFile }?.readBytes()
                     for (player in players) {
-                        val gameDir = root.resolve(player.name.lowercase()).apply { mkdirs() }
+                        val gameDir = root.resolve(player.directoryName).apply { mkdirs() }
                         if (options != null) gameDir.resolve("options.txt").writeBytes(options)
                         val config = gameDir.resolve("config").apply { mkdirs() }.resolve("control.properties")
                         updateTestRelay(config, player, port)
                         val args = launchArgs + listOf("--gameDir", gameDir.absolutePath,
                             "--username", player.name, "--uuid", player.uuid.toString()) +
                             (testServer?.let { listOf("--quickPlayMultiplayer", it) } ?: emptyList())
-                        val argFile = root.resolve("${player.name.lowercase()}.args")
+                        val argFile = root.resolve("${player.directoryName}.args")
                         argFile.writeText(args.joinToString("\n", postfix = "\n", transform = ::javaArgument))
-                        val client = start(player.name, ProcessBuilder(java, "@${argFile.absolutePath}").directory(gameDir))
+                        val client = start(player.name, ProcessBuilder(java, "@${argFile.absolutePath}").directory(gameDir), player.logName)
                         logger.lifecycle("Started Minecraft as ${player.name}. Log: ${client.log.absolutePath}")
                     }
 

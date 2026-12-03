@@ -16,9 +16,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(LocalPlayer.class)
 abstract class LocalPlayerMixin {
-    @Inject(method = "tick", at = @At("HEAD"))
+    @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
     private void control$tickRemoteMotion(CallbackInfo ci) {
-        ControlClient.tickRemoteMotion((LocalPlayer) (Object) this);
+        LocalPlayer player = (LocalPlayer) (Object) this;
+        if (ControlClient.pauseMirrorPlayerTick(player)) {
+            ci.cancel();
+        } else {
+            ControlClient.tickRemoteMotion(player);
+        }
     }
 
     @Redirect(method = "aiStep", at = @At(value = "INVOKE",

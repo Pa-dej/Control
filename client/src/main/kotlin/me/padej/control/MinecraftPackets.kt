@@ -28,8 +28,10 @@ import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.crafting.display.RecipeDisplayEntry
 import net.minecraft.world.item.crafting.display.RecipeDisplayId
 import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.scores.DisplaySlot
 import org.slf4j.LoggerFactory
 import java.util.EnumSet
+import java.util.Optional
 
 internal class MinecraftPackets(registries: RegistryAccess, context: GameProtocols.Context) {
     private val decorator = RegistryFriendlyByteBuf.decorator(registries)
@@ -94,7 +96,7 @@ internal fun canMirror(packet: Packet<*>, channels: ModChannels): Boolean = when
     is ClientboundCookieRequestPacket, is ClientboundStoreCookiePacket,
     is ClientboundServerLinksPacket, is ClientboundCustomReportDetailsPacket,
     is ClientboundTransferPacket, is ClientboundDisconnectPacket, is ClientboundStartConfigurationPacket,
-    is ClientboundServerDataPacket, is ClientboundRespawnPacket, is ClientboundPlayerCombatKillPacket,
+    is ClientboundServerDataPacket, is ClientboundRespawnPacket,
     is ClientboundClearDialogPacket, is ClientboundShowDialogPacket, is ClientboundUpdateTagsPacket,
     is ClientboundChunkBatchStartPacket, is ClientboundChunkBatchFinishedPacket,
     is ClientboundPlayerChatPacket, is ClientboundDeleteChatPacket, is ClientboundDisguisedChatPacket,
@@ -215,6 +217,20 @@ internal class WorldSnapshot {
             ClockNetworkState(clock.totalTicks, clock.partialTick, clock.rate)
         }
         send(ClientboundSetTimePacket(level.gameTime, clocks))
+        val scoreboard = player.connection.scoreboard()
+        for (team in scoreboard.playerTeams) {
+            send(ClientboundSetPlayerTeamPacket.createAddOrModifyPacket(team, true))
+        }
+        for (objective in scoreboard.objectives) {
+            send(ClientboundSetObjectivePacket(objective, ClientboundSetObjectivePacket.METHOD_ADD))
+            for (score in scoreboard.listPlayerScores(objective)) {
+                send(ClientboundSetScorePacket(score.owner(), objective.name, score.value(),
+                    Optional.ofNullable(score.display()), Optional.ofNullable(score.numberFormatOverride())))
+            }
+        }
+        for (slot in DisplaySlot.entries) {
+            scoreboard.getDisplayObjective(slot)?.let { send(ClientboundSetDisplayObjectivePacket(slot, it)) }
+        }
         player.connection.waypointManager.forEachWaypoint(player) { waypoint ->
             send(ClientboundTrackedWaypointPacket(ClientboundTrackedWaypointPacket.Operation.TRACK, waypoint))
         }

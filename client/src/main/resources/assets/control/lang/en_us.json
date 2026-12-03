@@ -25,6 +25,8 @@
   "control.session.original_world": "the controller's original world needs attention",
   "control.session.target_left": "the controlled player left their Minecraft world",
   "control.session.session_timeout": "session timed out",
+  "control.session.network_paused": "Control paused while the connection recovers",
+  "control.session.network_resumed": "Control resumed",
   "control.session.request_declined": "Control request declined",
   "control.session.peer_queue_full": "the other player could not receive packets in time",
   "control.pack.title": "Resource pack from the controlled server",

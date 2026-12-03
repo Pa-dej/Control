@@ -9,6 +9,7 @@ import com.mojang.blaze3d.vertex.VertexConsumer
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements
 import net.minecraft.client.Minecraft
+import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.navigation.ScreenRectangle
 import net.minecraft.client.gui.render.TextureSetup
 import net.minecraft.client.player.LocalPlayer
@@ -23,6 +24,8 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 internal object ControlVignette {
+    data class Appearance(val sessionId: UUID, val snapshot: Long, val controllerId: UUID)
+
     private val elementId = Identifier.fromNamespaceAndPath("control", "control_vignette")
     private val renderPipeline = RenderPipelines.register(RenderPipeline.builder()
         .withLocation(Identifier.fromNamespaceAndPath("control", "pipeline/control_vignette"))
@@ -38,39 +41,54 @@ internal object ControlVignette {
         .withCull(false)
         .build())
 
-    private const val FADE_NANOS = 180_000_000L
-    private var visible = false
+    private const val ENTER_NANOS = 250_000_000L
+    private const val EXIT_NANOS = 180_000_000L
+    private var appearance: Appearance? = null
     private var fadeFrom = 0f
     private var fadeStarted = 0L
     private var waveStarted = 0L
     private var tint = -1
+    private var currentAppearance: () -> Appearance? = { null }
 
-    fun register(controller: () -> UUID?) {
+    fun register(appearanceSupplier: () -> Appearance?) {
+        currentAppearance = appearanceSupplier
         HudElementRegistry.attachElementAfter(VanillaHudElements.MISC_OVERLAYS, elementId) { graphics, _ ->
-            val minecraft = Minecraft.getInstance()
-            val player = minecraft.player
-            if (player == null) {
-                visible = false
-                fadeFrom = 0f
-                return@attachElementAfter
-            }
-            val id = controller()
-            val now = System.nanoTime()
-            val opacity = opacityAt(now)
-            if ((id != null) != visible) {
-                fadeFrom = opacity
-                fadeStarted = now
-                visible = id != null
-                if (visible && opacity == 0f) waveStarted = now
-            }
-            if (id != null) tint = markerColor(player, id)
-            if (opacity <= 0f || graphics.guiWidth() <= 0 || graphics.guiHeight() <= 0) return@attachElementAfter
-
-            val time = ((now - waveStarted) / 1_000_000_000.0).toFloat()
-            val motion = (minecraft.options.screenEffectScale().get().coerceIn(0.0, 1.0) * 255).roundToInt()
-            graphics.guiRenderState.addGuiElement(ShaderQuad(Matrix3x2f(graphics.pose()), graphics.guiWidth(),
-                graphics.guiHeight(), time, opacity, ARGB.color(motion, tint)))
+            if (Minecraft.getInstance().gui.screen() == null) render(graphics)
         }
+    }
+
+    @JvmStatic
+    fun renderOnScreen(graphics: GuiGraphicsExtractor) {
+        if (render(graphics)) graphics.nextStratum()
+    }
+
+    private fun render(graphics: GuiGraphicsExtractor): Boolean {
+        val minecraft = Minecraft.getInstance()
+        val player = minecraft.player
+        if (player == null) {
+            appearance = null
+            fadeFrom = 0f
+            return false
+        }
+        if (minecraft.gui.hud.isHidden || graphics.guiWidth() <= 0 || graphics.guiHeight() <= 0) return false
+        val next = currentAppearance()
+        val now = System.nanoTime()
+        if (next != appearance) {
+            // A new activation may arrive before the HUD has rendered the inactive state.
+            fadeFrom = if (next != null && appearance != null) 0f else opacityAt(now)
+            fadeStarted = now
+            appearance = next
+            if (next != null && fadeFrom == 0f) waveStarted = now
+        }
+        if (next != null) tint = markerColor(player, next.controllerId)
+        val opacity = opacityAt(now)
+        if (opacity <= 0f) return false
+
+        val time = ((now - waveStarted) / 1_000_000_000.0).toFloat()
+        val motion = (minecraft.options.screenEffectScale().get().coerceIn(0.0, 1.0) * 255).roundToInt()
+        graphics.guiRenderState.addGuiElement(ShaderQuad(Matrix3x2f(graphics.pose()), graphics.guiWidth(),
+            graphics.guiHeight(), time, opacity, ARGB.color(motion, tint)))
+        return true
     }
 
     private fun markerColor(player: LocalPlayer, id: UUID): Int {
@@ -82,8 +100,10 @@ internal object ControlVignette {
     }
 
     private fun opacityAt(now: Long): Float {
-        val target = if (visible) 1f else 0f
-        val progress = ((now - fadeStarted).toDouble() / FADE_NANOS).toFloat()
+        val entering = appearance != null
+        val target = if (entering) 1f else 0f
+        val duration = if (entering) ENTER_NANOS else EXIT_NANOS
+        val progress = ((now - fadeStarted).toDouble() / duration).toFloat()
         if (progress >= 1f || fadeFrom == target) return target
         if (progress <= 0f) return fadeFrom
         // Invert the x axis of cubic-bezier(0.23, 1, 0.32, 1) to sample its opacity.

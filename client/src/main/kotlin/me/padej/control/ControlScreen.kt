@@ -99,8 +99,7 @@ internal class ControlScreen(private val parent: Screen?) : Screen(Component.tra
         val actionY = navigationY + 25
         val actionWidth = (panelWidth - 8) / 3
         accept = button(Component.translatable("control.screen.accept"), panelX, actionY, actionWidth) {
-            ControlClient.answer(true)
-            onClose()
+            if (ControlClient.answer(true)) minecraft.gui.setScreen(null)
         }
         decline = button(Component.translatable("control.screen.decline"), panelX + actionWidth + 4,
             actionY, actionWidth) { ControlClient.answer(false) }

@@ -10,9 +10,10 @@ out vec4 fragColor;
 const float VIGNETTE_SPREAD = 0.2;
 const float VIGNETTE_INTENSITY = 0.8;
 const float WAVE_PERIOD = 5.0;
-const float WAVE_STRENGTH = 0.45;
+const float WAVE_STRENGTH = 0.28;
 const float WAVE_WIDTH = 0.16;
-const float BREATH_AMOUNT = 0.08;
+const float HALO_STRENGTH = 0.28;
+const float TAU = 6.2831853;
 
 float wave(float d, float phase, float reach) {
     float r = phase * reach;
@@ -58,13 +59,15 @@ void main() {
     float phase0 = fract(iTime / WAVE_PERIOD);
     float phase1 = fract(phase0 + 0.5);
     float w = (wave(d, phase0, reach) + wave(d, phase1, reach)) * pow(border, 1.5) * motion;
-    float breath = mix(1.0, (1.0 - BREATH_AMOUNT) + BREATH_AMOUNT * sin(iTime * 1.2), motion);
+    float pulse = (0.5 + 0.5 * sin(TAU * phase0)) * motion;
+    float halo = smoothstep(0.025, 0.65, border) * (1.0 - 0.25 * border);
+    float haloPulse = halo * pulse;
 
     vec3 softBlue = vec3(0.08, 0.58, 0.96);
     vec3 edgeGlow = vec3(0.40, 0.86, 1.00);
     vec3 waveTint = vec3(0.70, 0.95, 1.00);
     vec3 color = mix(softBlue, edgeGlow, pow(border, 2.0));
-    color = mix(color, waveTint, clamp(w, 0.0, 1.0) * 0.5);
+    color = mix(color, waveTint, clamp(0.35 * w + 0.55 * haloPulse, 0.0, 1.0));
 
     vec3 palette = rgbToHsv(color);
     vec3 marker = rgbToHsv(vertexColor.rgb);
@@ -73,7 +76,7 @@ void main() {
     palette.y = clamp(palette.y * (marker.y / reference.y), 0.0, 1.0);
     color = hsvToRgb(palette);
 
-    float glow = border * breath + w * WAVE_STRENGTH;
+    float glow = border + w * WAVE_STRENGTH + haloPulse * HALO_STRENGTH;
     float grain = (fract(sin(dot(fragCoord, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 0.008;
     float alpha = clamp(glow * VIGNETTE_INTENSITY + grain, 0.0, 1.0) * visibility;
     fragColor = vec4(color * alpha, alpha);

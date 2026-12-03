@@ -17,14 +17,13 @@ import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl
 import net.fabricmc.loader.api.FabricLoader
 import net.minecraft.client.Minecraft
 import net.minecraft.client.KeyMapping
-import net.minecraft.client.gui.components.ChatComponent.ChatMethod
 import net.minecraft.client.gui.screens.options.controls.KeyBindsScreen
-import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.client.input.KeyEvent
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.core.particles.ParticleOptions
 import net.minecraft.client.multiplayer.ClientPacketListener
+import net.minecraft.client.multiplayer.prediction.BlockStatePredictionHandler
 import net.minecraft.client.player.LocalPlayer
 import net.minecraft.network.Connection
 import net.minecraft.network.SkipPacketDecoderException
@@ -34,10 +33,12 @@ import net.minecraft.network.chat.LastSeenMessages
 import net.minecraft.network.protocol.Packet
 import net.minecraft.network.protocol.common.ServerboundClientInformationPacket
 import net.minecraft.network.protocol.common.ClientboundShowDialogPacket
+import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket
 import net.minecraft.network.protocol.common.ClientboundPingPacket
 import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket
 import net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket
+import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket
 import net.minecraft.network.protocol.common.ServerboundPongPacket
 import net.minecraft.network.protocol.common.ServerboundResourcePackPacket
 import net.minecraft.network.protocol.game.*
@@ -46,6 +47,7 @@ import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.HumanoidArm
 import net.minecraft.world.entity.PositionMoveRotation
+import net.minecraft.world.entity.Relative
 import net.minecraft.world.entity.player.Input
 import net.minecraft.world.entity.player.Inventory
 import net.minecraft.world.entity.player.PlayerModelPart
@@ -55,18 +57,39 @@ import me.padej.control.mixin.ClientLevelAccess
 import org.lwjgl.glfw.GLFW
 import org.slf4j.LoggerFactory
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption.APPEND
+import java.nio.file.StandardOpenOption.CREATE
+import java.time.Instant
 import java.util.BitSet
+import java.util.EnumSet
 import java.util.UUID
 import java.util.WeakHashMap
 import java.util.concurrent.CompletableFuture
 
 private const val RELAY_TOKEN_REJECTED = "Control authentication failed for this Minecraft profile."
+private const val MAX_PENDING_MOVEMENT_PACKETS = 256
+private const val MAX_PENDING_MOVEMENT_BYTES = 4 * MAX_WIRE_SIZE
+private const val MAX_PENDING_SERVER_PINGS = 256
+private const val SERVER_PING_TIMEOUT = 10_000_000_000L
+private const val MOVEMENT_TICK_NANOS = 50_000_000L
+private const val MAX_TICK_SCHEDULING_DELAY = 35_000_000L
+private const val MAX_INPUT_QUEUE_AGE = 750_000_000L
+private const val RESPAWN_RETRY_NANOS = 1_000_000_000L
+private const val SESSION_PROBE_INTERVAL = 500_000_000L
+private const val SESSION_LINK_STALL = 1_500_000_000L
+private const val SESSION_RECOVERY_TIMEOUT = 30_000_000_000L
 
 object ControlClient : ClientModInitializer {
     private val logger = LoggerFactory.getLogger("control")
     private val minecraft get() = Minecraft.getInstance()
     private val relayProfile get() = minecraft.user.let { GameProfile(it.profileId, it.name) }
     private val config by lazy { ControlConfig(FabricLoader.getInstance().configDir.resolve("control.properties")) }
+    private val logoutLog by lazy {
+        val loader = FabricLoader.getInstance()
+        loader.gameDir.resolve("logs/logouts.log").takeIf { "--debug" in loader.getLaunchArguments(true) }
+    }
+    private var loggedLogoutId: UUID? = null
     private var appliedConfig: RelayConfig? = null
     private var nextConfigCheck = 0L
     private var relayNotice: Component? = null
@@ -100,12 +123,16 @@ object ControlClient : ClientModInitializer {
     private var sendingRemote = false
     private var dispatchingTargetPacket = false
     private var replayingMining = false
+    private var previewingMining = false
     private var delegatedCommand = false
     // Vanilla uses -1 as the sentinel for an inactive suggestion request.
     private var nextSuggestionId = -2
 
     private data class Request(val id: UUID, val incoming: Boolean, val peer: String, var approved: Boolean = false)
     private data class RelayLogin(val token: String, val password: String, val rememberPassword: Boolean)
+
+    private data class LogoutCause(val source: String, val reason: String, val detail: String? = null,
+                                   val failure: Throwable? = null, val closeStatus: Int? = null)
 
     private enum class EndReason(val wire: String) {
         STOPPED("Control stopped"),
@@ -146,20 +173,42 @@ object ControlClient : ClientModInitializer {
         var transitionAt: Long? = null
         var snapshotEnded = false
         var readySent = false
+        var awaitingRespawn = false
+        var lastRespawnRequestAt: Long? = null
         var tx = 0L
         var rx = 0L
         var teleport: MirrorTeleport? = null
         var remoteTickEnds = false
+        var nextRemoteTickAt: Long? = null
+        var lastRemoteTickAt = 0L
+        var networkPauseAt: Long? = null
+        var peerTrafficResumed = false
+        val pendingMovement = ArrayList<Packet<*>>()
+        var pendingMovementBytes = 0
         val predictions = LinkedHashMap<Int, Int>()
         val pendingChunks = LinkedHashSet<ChunkPos>()
         var suggestions: Pair<Int, Int>? = null
         val mining = MiningFeedback()
         val packs = if (targetConnection == null) MirrorResourcePacks(minecraft) else null
         val snapshotPacks = LinkedHashMap<UUID, ClientboundResourcePackPushPacket>()
-        var pingId = 0
+        var pingId = 0L
+        var lastProbeReplyId = 0L
+        val sentProbes = LinkedHashMap<Long, Long>()
         var pingSentAt = 0L
         var pingReceivedAt = 0L
         var sessionPing: Long? = null
+        var remoteServerPings = false
+        var nextServerPing = 0
+        val serverPings = ArrayDeque<ServerPing>()
+
+        fun clearPendingMovement() {
+            pendingMovement.clear()
+            pendingMovementBytes = 0
+        }
+    }
+
+    private class ServerPing(val ticket: Int, val reply: ServerboundPongPacket, val queuedAt: Long) {
+        val corrections = ArrayList<Packet<*>>()
     }
 
     private class MirrorTeleport(val id: Int, val startedAt: Long) {
@@ -216,14 +265,21 @@ object ControlClient : ClientModInitializer {
                 .executes { openScreenRequested = true; 1 }
                 .then(literal("apply").requires { it.attended() }.executes { answer(true); 1 })
                 .then(literal("deny").requires { it.attended() }.executes { answer(false); 1 })
-                .then(literal("stop").requires { it.attended() }.executes { stop(); 1 })
+                .then(literal("stop").requires { it.attended() }.executes { stop(source = "stop_command"); 1 })
                 .then(argument("player", StringArgumentType.word()).requires { it.attended() }.executes {
                     invite(StringArgumentType.getString(it, "player")); 1
                 }))
         }
         ClientTickEvents.END_CLIENT_TICK.register { tick() }
-        ClientLifecycleEvents.CLIENT_STOPPING.register { lanRelay?.stop() }
-        ControlVignette.register { session?.takeIf { it.active && it.motion != null }?.controllerId }
+        ClientLifecycleEvents.CLIENT_STOPPING.register {
+            recordLogout(LogoutCause("minecraft_shutdown", "Minecraft closed"))
+            lanRelay?.stop()
+        }
+        ControlVignette.register {
+            session?.takeIf { it.active && it.motion != null }?.let { current ->
+                current.controllerId?.let { ControlVignette.Appearance(current.id, current.snapshot, it) }
+            }
+        }
     }
 
     private fun tick() {
@@ -250,11 +306,7 @@ object ControlClient : ClientModInitializer {
             if (session === running && mirror.isViewing) mirror.showUnconfirmedHits(now)
             if (session === running && running.active && mirror.isViewing) {
                 running.packs?.tick()
-                if (now - running.pingSentAt >= 2_000_000_000L) safely {
-                    if (now - running.pingReceivedAt >= 6_000_000_000L) running.sessionPing = null
-                    running.pingSentAt = now
-                    outgoing(running, ServerboundPongPacket(++running.pingId), false)
-                }
+                safely { tickMirrorLink(running, now) }
             }
             if (session === running && running.snapshotEnded && !running.readySent && mirror.listener.hasClientLoaded() &&
                 minecraft.gui.screen() !is net.minecraft.client.gui.screens.LevelLoadingScreen
@@ -277,12 +329,31 @@ object ControlClient : ClientModInitializer {
         if (session === running && running?.targetConnection != null) {
             safely { tickTarget(running, now) }
         }
+        if (session === running && running?.networkPauseAt?.let { now - it >= SESSION_RECOVERY_TIMEOUT } == true) {
+            stop(EndReason.SESSION_TIMEOUT, source = "network_recovery", debugDetail = "The mirror did not reload after a network stall")
+        }
 
         lanRelay?.checkStartup()
         refreshConfig(now)
         if (admissionScreen?.let { minecraft.gui.screen() !== it } == true) cancelAdmission()
         if (authenticated) announceAvailability(session?.let { it.targetConnection != null } ?: canReceiveControl())
         if (socket == null && now >= retryAt) connect(now)
+    }
+
+    private fun tickMirrorLink(current: Session, now: Long) {
+        if (!current.awaitingRespawn && current.lastProbeReplyId > 0L && current.networkPauseAt == null &&
+            now - current.pingReceivedAt >= SESSION_LINK_STALL) {
+            current.sessionPing = null
+            pauseForNetwork(current, now, "No reply to the session probe")
+        }
+        if (now - current.pingSentAt >= SESSION_PROBE_INTERVAL) {
+            current.pingSentAt = now
+            if (current.sentProbes.size == 8) current.sentProbes.remove(current.sentProbes.keys.first())
+            val id = ++current.pingId
+            current.sentProbes[id] = now
+            // Probes continue during a pause so the target can see when traffic resumes.
+            outgoing(current, ServerboundKeepAlivePacket(id), false)
+        }
     }
 
     private fun tickTarget(current: Session, now: Long) {
@@ -292,7 +363,7 @@ object ControlClient : ClientModInitializer {
         }
         val transitionAt = current.transitionAt
         if (transitionAt != null) {
-            if (canReceiveControl()) {
+            if ((current.networkPauseAt == null || current.peerTrafficResumed) && canReceiveControl()) {
                 sendSnapshot(current, checkNotNull(original))
             } else if (now - transitionAt > 40_000_000_000L) {
                 stop(EndReason.WORLD_LOAD_TIMEOUT)
@@ -303,12 +374,21 @@ object ControlClient : ClientModInitializer {
             stop(EndReason.TARGET_WORLD_CHANGED)
             return
         }
-        if (minecraft.player?.isAlive == false) {
-            stop(EndReason.TARGET_DIED)
+        if (minecraft.player?.isAlive == false) awaitTargetRespawn(current, checkNotNull(original))
+        if (current.awaitingRespawn) {
+            sendSnapshotChunks(current)
+            return
+        }
+        if (current.active && now - current.lastRemoteTickAt >= SESSION_LINK_STALL) {
+            recoverTargetLink(current, now, "No input ticks received from the viewer")
             return
         }
         if (current.teleport?.let { now - it.startedAt > 10_000_000_000L } == true) {
             stop(EndReason.TELEPORT_TIMEOUT)
+            return
+        }
+        if (current.serverPings.firstOrNull()?.let { now - it.queuedAt > SERVER_PING_TIMEOUT } == true) {
+            stop(EndReason.SESSION_TIMEOUT)
             return
         }
         tickMining(current)
@@ -331,7 +411,8 @@ object ControlClient : ClientModInitializer {
             retryAt = if (rejected != null) Long.MAX_VALUE else System.nanoTime() + 5_000_000_000L
             relayNotice = null
             logger.info("{}", relay.closeReason)
-            finish(relayFailureDetail(relay.closeReason))
+            finish(relayFailureDetail(relay.closeReason), LogoutCause("relay_socket", relay.closeReason,
+                failure = relay.closeFailure, closeStatus = relay.closeStatus))
             if (relay.closeStatus == INVALID_PASSWORD_CLOSE && relayInfo?.passwordRequired == true) {
                 if (appliedConfig?.password?.isNotEmpty() == true) saveAdmission(password = "")
                 promptPassword(invalid = true)
@@ -342,9 +423,10 @@ object ControlClient : ClientModInitializer {
         repeat(256) {
             if (relay !== socket || relay.isClosed) return
             safely {
-                when (val message = relay.next() ?: return) {
+                val nextTickAt = session?.takeIf { it.active }?.nextRemoteTickAt
+                when (val message = relay.next(nextTickAt == null || System.nanoTime() >= nextTickAt) ?: return) {
                     is RelaySocket.Incoming.Control -> receive(message.message)
-                    is RelaySocket.Incoming.Minecraft -> receive(message.packet)
+                    is RelaySocket.Incoming.Minecraft -> receive(message)
                 }
             }
             if (System.nanoTime() >= deadline) return
@@ -494,7 +576,7 @@ object ControlClient : ClientModInitializer {
         } catch (error: Exception) {
             logger.warn("Control session failed", error)
             if (session != null || pending != null) {
-                stop(EndReason.CLIENT_ERROR, detail = error.message ?: error.javaClass.simpleName)
+                stop(EndReason.CLIENT_ERROR, detail = error.message ?: error.javaClass.simpleName, failure = error)
             }
             else socket?.close()
         }
@@ -518,12 +600,19 @@ object ControlClient : ClientModInitializer {
         send("invite", "target" to peer.id)
     }
 
-    internal fun answer(accept: Boolean) {
+    internal fun answer(accept: Boolean): Boolean {
         val request = pending?.takeIf { it.incoming && !instantRelay }
-            ?: return notify("No incoming request awaiting confirmation.")
-        if (accept && !canReceiveControl()) return notify("Load a Minecraft world before accepting control.")
+        if (request == null) {
+            notify("No incoming request awaiting confirmation.")
+            return false
+        }
+        if (accept && !canReceiveControl()) {
+            notify("Load a Minecraft world before accepting control.")
+            return false
+        }
         request.approved = accept
         send("answer", "id" to request.id, "accept" to accept)
+        return true
     }
 
     private fun send(type: String, vararg fields: Pair<String, Any>) {
@@ -579,6 +668,7 @@ object ControlClient : ClientModInitializer {
                     it.nextMirror == null) { "Duplicate mirror profile" }
                 it.snapshot = snapshot
                 it.active = false
+                it.awaitingRespawn = false
                 it.snapshotEnded = false
                 it.readySent = false
                 it.mining.reset()
@@ -592,6 +682,7 @@ object ControlClient : ClientModInitializer {
                 it.bootstrap = Bootstrap(profile, channels, original != null)
                 it.snapshotPacks.clear()
                 it.sessionPing = null
+                it.sentProbes.clear()
             }
             "snapshot_end" -> session?.takeIf { it.id == id() && it.mirror != null &&
                 it.snapshot == (message.get("snapshot")?.asLong ?: 0L) }?.let {
@@ -602,13 +693,21 @@ object ControlClient : ClientModInitializer {
             "started" -> session?.takeIf { it.id == id() && it.transitionAt == null &&
                 it.snapshot == (message.get("snapshot")?.asLong ?: 0L) }?.let {
                 it.active = true
+                val now = System.nanoTime()
+                it.lastRemoteTickAt = now
+                it.pingReceivedAt = now
+                if (it.networkPauseAt != null) {
+                    it.networkPauseAt = null
+                    minecraft.gui.chatListener().handleSystemMessage(Component.translatable("control.session.network_resumed"), false)
+                }
                 sneakPresses = 0
                 if (it.snapshot == 0L) notify("Control active. Use /control stop or the Stop Control key to end the session.")
                 logger.info("Control session {} active ({})", it.id, if (it.mirror == null) "target" else "controller")
             }
             "ended" -> if (session?.id == id() || pending?.id == id()) {
                 val reason = message.get("reason").asString
-                finish(EndReason.entries.firstOrNull { it.wire == reason }?.message() ?: Component.literal(reason))
+                finish(EndReason.entries.firstOrNull { it.wire == reason }?.message() ?: Component.literal(reason),
+                    LogoutCause("relay_session", reason))
             }
             "error" -> {
                 if (pending == null && session == null) sendingInvite = false
@@ -635,7 +734,6 @@ object ControlClient : ClientModInitializer {
                 val source = checkNotNull(original)
                 val current = Session(id, peer, source.connection, controllerId = peerId)
                 session = current
-                KeyMapping.releaseAll()
                 notify("Preparing Control for $peer.")
                 sendSnapshot(current, source)
             }
@@ -656,6 +754,8 @@ object ControlClient : ClientModInitializer {
             current.snapshot++
             current.transitionAt = null
         }
+        current.awaitingRespawn = false
+        current.lastRespawnRequestAt = null
         current.motion = RemoteMotion(player, checkNotNull(minecraft.level))
         current.targetPackets = MinecraftPackets(source.registryAccess()) { player.hasInfiniteMaterials() }
         current.appearance?.let { applyAppearance(current, it) }
@@ -697,13 +797,22 @@ object ControlClient : ClientModInitializer {
         }
     }
 
-    private fun receive(bytes: ByteArray) {
+    private fun receive(message: RelaySocket.Incoming.Minecraft) {
         val current = session ?: return
-        val buffer = ByteBuffer.wrap(bytes)
+        val buffer = ByteBuffer.wrap(message.packet)
         if (UUID(buffer.long, buffer.long) != current.id) return
-        check(buffer.long == ++current.rx) { "Missing Control packet" }
+        val sequence = buffer.long
+        check(sequence == ++current.rx) { "Missing Control packet (expected ${current.rx}, received $sequence)" }
         val kind = buffer.get()
-        if (current.targetConnection != null && !current.active) return
+        if (current.targetConnection != null && !current.active) {
+            current.networkPauseAt?.let { if (message.receivedAt - it > 0L) current.peerTrafficResumed = true }
+            return
+        }
+        val queueAge = System.nanoTime() - message.receivedAt
+        if (current.targetConnection != null && !current.awaitingRespawn && queueAge > MAX_INPUT_QUEUE_AGE) {
+            recoverTargetLink(current, System.nanoTime(), "Control input waited ${queueAge / 1_000_000L} ms in the receive queue")
+            return
+        }
         val payload = ByteArray(buffer.remaining()).also { buffer.get(it) }
         if (kind == CONFIGURATION_FRAME) {
             val bootstrap = checkNotNull(current.bootstrap) { "Unexpected Minecraft configuration packet" }
@@ -724,11 +833,17 @@ object ControlClient : ClientModInitializer {
         }
         try {
             if (toViewer) {
-                if (packet is ClientboundPingPacket) {
-                    if (current.active && packet.id == current.pingId) {
+                if (packet is ClientboundKeepAlivePacket) {
+                    val sentAt = current.sentProbes.remove(packet.id)
+                    if (current.active && sentAt != null && packet.id > current.lastProbeReplyId) {
+                        current.lastProbeReplyId = packet.id
                         current.pingReceivedAt = System.nanoTime()
-                        current.sessionPing = current.pingReceivedAt - current.pingSentAt
+                        current.sessionPing = current.pingReceivedAt - sentAt
                     }
+                    return
+                }
+                if (packet is ClientboundPingPacket) {
+                    if (current.active) checkNotNull(current.mirror).receive(packet)
                     return
                 }
                 if (!canMirror(packet, modChannels)) return
@@ -746,13 +861,31 @@ object ControlClient : ClientModInitializer {
                         if (current.snapshotEnded) current.packs?.pop(id)
                         else if (id == null) current.snapshotPacks.clear() else current.snapshotPacks.remove(id)
                     }
-                    else -> checkNotNull(current.mirror).receive(packet)
+                    else -> {
+                        if (isPlayerDeath(packet, minecraft.player)) {
+                            current.awaitingRespawn = true
+                            KeyMapping.releaseAll()
+                        }
+                        checkNotNull(current.mirror).receive(packet)
+                    }
                 }
+            } else if (packet is ServerboundKeepAlivePacket) {
+                current.remoteServerPings = true
+                outgoing(current, ClientboundKeepAlivePacket(packet.id), true)
             } else if (packet is ServerboundPongPacket) {
-                // These packets measure the Control path without involving the Minecraft server.
-                outgoing(current, ClientboundPingPacket(packet.id), true)
-            } else if (canControl(packet, modChannels)) {
-                applyRemote(current, packet)
+                if (current.remoteServerPings) {
+                    val waiting = current.serverPings.firstOrNull()
+                    if (waiting?.ticket == packet.id) sendServerPingReply(current, checkNotNull(original))
+                } else {
+                    // Older viewers use these two packet types for their relay probe.
+                    outgoing(current, ClientboundPingPacket(packet.id), true)
+                }
+            } else if (packet.isRespawnRequest()) {
+                if (current.awaitingRespawn && acceptRespawnRequest(current)) {
+                    sendToTarget(checkNotNull(original), packet)
+                }
+            } else if (!current.awaitingRespawn && canControl(packet, modChannels)) {
+                receiveRemote(current, packet, payload.size)
             }
         } catch (error: Exception) {
             if (!skipCustomPayload(packet, error)) throw error
@@ -770,6 +903,45 @@ object ControlClient : ClientModInitializer {
         current.appearance = appearance
         appearance.applyTo(player)
         sendToTarget(player.connection, ServerboundClientInformationPacket(appearance.applyTo(minecraft.options.buildPlayerInformation())))
+    }
+
+    private fun receiveRemote(current: Session, packet: Packet<*>, size: Int) {
+        if (packet is ServerboundClientTickEndPacket) {
+            current.lastRemoteTickAt = System.nanoTime()
+            current.remoteTickEnds = true
+            if (current.teleport != null) return
+            val listener = checkNotNull(minecraft.connection)
+            try {
+                for (queued in current.pendingMovement) {
+                    try {
+                        applyRemote(current, queued)
+                    } catch (error: Exception) {
+                        if (!skipCustomPayload(queued, error)) throw error
+                    }
+                }
+            } finally {
+                current.clearPendingMovement()
+                sendToTarget(listener, packet)
+                // Preserve the tick cadence across render-frame jitter, with a bound on catch-up.
+                val now = System.nanoTime()
+                val scheduled = current.nextRemoteTickAt
+                current.nextRemoteTickAt = if (scheduled == null || now - scheduled > MAX_TICK_SCHEDULING_DELAY) {
+                    now + MOVEMENT_TICK_NANOS
+                } else {
+                    scheduled + MOVEMENT_TICK_NANOS
+                }
+            }
+        } else if (current.teleport == null && (current.pendingMovement.isNotEmpty() ||
+                packet is ServerboundMovePlayerPacket || packet is ServerboundMoveVehiclePacket)) {
+            // A relay read can stop mid-tick. Keep movement and the remaining input together so
+            // vanilla can process server packets (including pings) before the next movement tick.
+            check(current.pendingMovement.size < MAX_PENDING_MOVEMENT_PACKETS &&
+                current.pendingMovementBytes + size <= MAX_PENDING_MOVEMENT_BYTES) { "Incomplete Control movement tick exceeded its limit" }
+            current.pendingMovement.add(packet)
+            current.pendingMovementBytes += size
+        } else {
+            applyRemote(current, packet)
+        }
     }
 
     private fun applyRemote(current: Session, packet: Packet<*>) {
@@ -798,11 +970,6 @@ object ControlClient : ClientModInitializer {
                 player.connection.send(ServerboundCommandSuggestionPacket(id, packet.command))
                 return
             }
-        }
-        if (packet is ServerboundClientTickEndPacket) {
-            current.remoteTickEnds = true
-            if (current.teleport == null) sendToTarget(player.connection, packet)
-            return
         }
         val teleport = current.teleport
         if (teleport != null) {
@@ -907,6 +1074,38 @@ object ControlClient : ClientModInitializer {
         }
     }
 
+    private fun sendServerPingReply(current: Session, listener: ClientPacketListener) {
+        val waiting = current.serverPings.removeFirst()
+        sendToTarget(listener, waiting.reply)
+        waiting.corrections.forEach { sendToTarget(listener, it) }
+    }
+
+    private fun flushServerPingReplies(current: Session, listener: ClientPacketListener) {
+        if (listener.connection.isConnected) {
+            while (current.serverPings.isNotEmpty()) sendServerPingReply(current, listener)
+        }
+        current.serverPings.clear()
+    }
+
+    private fun deferServerPing(current: Session, reply: ServerboundPongPacket): Boolean {
+        if (!current.active || current.awaitingRespawn || !current.remoteServerPings) return false
+        if (current.serverPings.size == MAX_PENDING_SERVER_PINGS) {
+            stop(EndReason.SESSION_TIMEOUT)
+            return false
+        }
+        // Acknowledge the preceding world updates only once the client simulating movement sees them.
+        val waiting = ServerPing(++current.nextServerPing, reply, System.nanoTime())
+        current.serverPings.addLast(waiting)
+        safely { outgoing(current, ClientboundPingPacket(waiting.ticket), true) }
+        return true
+    }
+
+    private fun deferCorrection(current: Session, packet: Packet<*>): Boolean {
+        val waiting = current.serverPings.lastOrNull() ?: return false
+        waiting.corrections.add(packet)
+        return true
+    }
+
     private fun sendDelegatedCommand(listener: ClientPacketListener, command: String) {
         delegatedCommand = true
         try {
@@ -926,23 +1125,28 @@ object ControlClient : ClientModInitializer {
                 packet
             }
             ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
-            ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
-            ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK -> {
-                replayMining {
-                    when (packet.action) {
-                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK ->
-                            gameMode.startDestroyBlock(packet.pos, packet.direction)
-                        ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK -> {
-                            if (gameMode.isDestroying) {
-                                val level = checkNotNull(current.targetLevel) as ClientLevelAccess
-                                level.controlPrediction().startPredicting().use { gameMode.destroyBlock(packet.pos) }
+            ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK -> {
+                val sequence = prediction(current, packet.sequence) { handler ->
+                    if (packet.action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
+                        val before = handler.currentSequence()
+                        replayMining { gameMode.startDestroyBlock(packet.pos, packet.direction) }
+                        // Vanilla has already opened a prediction if it started breaking the block.
+                        handler.currentSequence().takeIf { it != before } ?: handler.startPredicting().use { it.currentSequence() }
+                    } else {
+                        handler.startPredicting().use {
+                            replayMining {
+                                gameMode.destroyBlock(packet.pos)
+                                gameMode.stopDestroyBlock()
                             }
-                            gameMode.stopDestroyBlock()
+                            it.currentSequence()
                         }
-                        else -> gameMode.stopDestroyBlock()
                     }
                 }
-                ServerboundPlayerActionPacket(packet.action, packet.pos, packet.direction, prediction(current, packet.sequence))
+                ServerboundPlayerActionPacket(packet.action, packet.pos, packet.direction, sequence)
+            }
+            ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK -> {
+                replayMining { gameMode.stopDestroyBlock() }
+                ServerboundPlayerActionPacket(packet.action, packet.pos, packet.direction)
             }
             else -> packet
         }
@@ -952,13 +1156,21 @@ object ControlClient : ClientModInitializer {
         val gameMode = minecraft.gameMode ?: return
         val pos = current.mining.pos ?: return
         if (!current.mining.isHeld || !gameMode.isDestroying || current.teleport != null) return
-        replayMining {
-            val level = checkNotNull(current.targetLevel)
-            if (gameMode.continueDestroyBlock(pos, current.mining.face) && !level.getBlockState(pos).isAir) {
-                level.addBreakingBlockEffect(pos, current.mining.face)
+        previewingMining = true
+        try {
+            replayMining {
+                val level = checkNotNull(current.targetLevel)
+                if (gameMode.continueDestroyBlock(pos, current.mining.face) && !level.getBlockState(pos).isAir) {
+                    level.addBreakingBlockEffect(pos, current.mining.face)
+                }
             }
+        } finally {
+            previewingMining = false
         }
     }
+
+    @JvmStatic
+    fun skipMiningPreviewPrediction(): Boolean = previewingMining
 
     private inline fun replayMining(action: () -> Unit) {
         replayingMining = true
@@ -969,14 +1181,81 @@ object ControlClient : ClientModInitializer {
         }
     }
 
-    private fun prediction(current: Session, remote: Int): Int {
+    private inline fun prediction(current: Session, remote: Int,
+                                  allocate: (BlockStatePredictionHandler) -> Int = { handler ->
+                                      handler.startPredicting().use { it.currentSequence() }
+                                  }): Int {
         if (remote == 0) return 0
         check(remote > 0) { "Invalid block prediction sequence" }
         check(current.predictions.size < 128)
         val level = checkNotNull(current.targetLevel) as ClientLevelAccess
-        val local = level.controlPrediction().startPredicting().use { it.currentSequence() }
+        val local = allocate(level.controlPrediction())
         current.predictions[local] = remote
         return local
+    }
+
+    private fun isPlayerDeath(packet: Packet<*>, player: LocalPlayer?): Boolean = when (packet) {
+        is ClientboundPlayerCombatKillPacket -> packet.playerId() == player?.id
+        is ClientboundSetHealthPacket -> packet.health <= 0f
+        else -> false
+    }
+
+    private fun Packet<*>.isRespawnRequest(): Boolean = this is ServerboundClientCommandPacket &&
+        action == ServerboundClientCommandPacket.Action.PERFORM_RESPAWN
+
+    private fun acceptRespawnRequest(current: Session): Boolean {
+        val now = System.nanoTime()
+        if (current.lastRespawnRequestAt?.let { now - it < RESPAWN_RETRY_NANOS } == true) return false
+        current.lastRespawnRequestAt = now
+        return true
+    }
+
+    private fun awaitTargetRespawn(current: Session, listener: ClientPacketListener) {
+        if (current.awaitingRespawn) return
+        current.awaitingRespawn = true
+        current.teleport = null
+        current.nextRemoteTickAt = null
+        current.clearPendingMovement()
+        flushServerPingReplies(current, listener)
+        current.motion?.input = Input.EMPTY
+        if (current.mining.isHeld) replayMining { minecraft.gameMode?.stopDestroyBlock() }
+        current.mining.reset()
+    }
+
+    private fun pauseForNetwork(current: Session, now: Long, detail: String) {
+        current.networkPauseAt = now
+        if (current.targetConnection == null) KeyMapping.releaseAll()
+        logger.info("Control session {} paused: {}", current.id, detail)
+        minecraft.gui.chatListener().handleSystemMessage(Component.translatable("control.session.network_paused"), false)
+    }
+
+    private fun recoverTargetLink(current: Session, now: Long, detail: String) {
+        val listener = checkNotNull(original)
+        pauseForNetwork(current, now, detail)
+        current.peerTrafficResumed = false
+        flushServerPingReplies(current, listener)
+        releaseTargetInput(current)
+        val player = checkNotNull(minecraft.player)
+        if (player.containerMenu !== player.inventoryMenu) {
+            sendToTarget(listener, ServerboundContainerClosePacket(player.containerMenu.containerId))
+            player.clientSideCloseContainer()
+        }
+        prepareTargetSnapshot(current, now)
+    }
+
+    private fun prepareTargetSnapshot(current: Session, now: Long) {
+        current.transitionAt = now
+        current.active = false
+        current.motion = null
+        current.targetPackets = null
+        current.teleport = null
+        current.remoteTickEnds = false
+        current.nextRemoteTickAt = null
+        current.clearPendingMovement()
+        current.predictions.clear()
+        current.pendingChunks.clear()
+        current.suggestions = null
+        current.mining.reset()
     }
 
     @JvmStatic
@@ -988,16 +1267,11 @@ object ControlClient : ClientModInitializer {
             return
         }
         if (running != null && running.targetConnection === listener.connection && changesTargetWorld(packet)) {
-            running.transitionAt = System.nanoTime()
-            running.active = false
-            running.motion = null
-            running.targetPackets = null
-            running.teleport = null
-            running.predictions.clear()
-            running.pendingChunks.clear()
-            running.suggestions = null
-            running.mining.reset()
-            KeyMapping.releaseAll()
+            flushServerPingReplies(running, listener)
+            prepareTargetSnapshot(running, System.nanoTime())
+        }
+        if (running != null && targetPacket && running.motion != null && isPlayerDeath(packet, minecraft.player)) {
+            awaitTargetRespawn(running, listener)
         }
         if (listener === original && packet is ClientboundCommandSuggestionsPacket &&
             packet.id() in (nextSuggestionId + 1)..-2) {
@@ -1015,7 +1289,7 @@ object ControlClient : ClientModInitializer {
         val mirror = session?.mirror
         if (mirror?.isViewing == true && listener === mirror.original) {
             if (changesOriginalView(packet)) {
-                stop(EndReason.ORIGINAL_WORLD)
+                stop(EndReason.ORIGINAL_WORLD, source = "background_world_packet", debugDetail = packet.type().id().toString())
             } else {
                 mirror.withOriginalView {
                     dispatch.run()
@@ -1090,8 +1364,17 @@ object ControlClient : ClientModInitializer {
                 is ClientboundSystemChatPacket -> if (packet.overlay()) outgoing(current, packet, true) else Unit
                 is ClientboundPlayerPositionPacket -> {
                     val player = checkNotNull(minecraft.player)
-                    if (current.active) current.teleport = MirrorTeleport(packet.id(), System.nanoTime())
-                    outgoing(current, ClientboundPlayerPositionPacket.of(packet.id(), PositionMoveRotation.of(player), emptySet()), true)
+                    if (current.active) {
+                        current.clearPendingMovement()
+                        current.teleport = MirrorTeleport(packet.id(), System.nanoTime())
+                    }
+                    // The target resolves the server coordinates. Relative momentum belongs to the
+                    // mirror, which simulates the player's movement and receives server impulses.
+                    val relativeVelocity = packet.relatives().filterTo(EnumSet.noneOf(Relative::class.java)) {
+                        it in Relative.DELTA || it == Relative.ROTATE_DELTA
+                    }
+                    val correction = PositionMoveRotation(player.position(), packet.change().deltaMovement(), player.yRot, player.xRot)
+                    outgoing(current, ClientboundPlayerPositionPacket.of(packet.id(), correction, relativeVelocity), true)
                 }
                 is ClientboundPlayerRotationPacket -> {
                     val player = checkNotNull(minecraft.player)
@@ -1148,10 +1431,14 @@ object ControlClient : ClientModInitializer {
         if (replayingMining && minecraft.isSameThread && connection === original?.connection) return true
         val current = session ?: return false
         if (connection === current.mirror?.wire || connection === current.nextMirror?.wire) {
-            if (current.active && packet !is ServerboundClientInformationPacket && canControl(packet, modChannels) &&
+            val mirrorPingReply = packet is ServerboundPongPacket && current.mirror?.isServerPingReply(packet) == true
+            val allowed = mirrorPingReply || if (current.awaitingRespawn) packet.isRespawnRequest()
+                else current.networkPauseAt == null && canControl(packet, modChannels)
+            if (current.active && packet !is ServerboundClientInformationPacket && allowed &&
                 current.mirror?.isCorrectionReply(packet) != true) {
                 minecraft.execute {
-                    if (session === current && current.active && connection === current.mirror?.wire) safely {
+                    if (session === current && current.active && connection === current.mirror?.wire &&
+                        (current.networkPauseAt == null || mirrorPingReply || packet.isRespawnRequest())) safely {
                         if (packet is ServerboundPlayerActionPacket) current.mining.update(packet)
                         val input = when (packet) {
                             is ServerboundChatPacket -> ServerboundChatPacket(packet.message(), packet.timeStamp(), 0L, null,
@@ -1172,9 +1459,15 @@ object ControlClient : ClientModInitializer {
                 sendToTarget(checkNotNull(original), ServerboundClientInformationPacket(appearance.applyTo(packet.information())))
                 true
             }
-            is ServerboundAcceptTeleportationPacket -> false
-            is ServerboundMovePlayerPacket, is ServerboundMoveVehiclePacket -> !dispatchingTargetPacket
-            is ServerboundClientTickEndPacket -> current.active && current.remoteTickEnds && current.teleport == null
+            is ServerboundPongPacket -> deferServerPing(current, packet)
+            is ServerboundClientCommandPacket -> {
+                current.awaitingRespawn && packet.isRespawnRequest() && !acceptRespawnRequest(current)
+            }
+            is ServerboundAcceptTeleportationPacket -> deferCorrection(current, packet)
+            is ServerboundMovePlayerPacket, is ServerboundMoveVehiclePacket ->
+                !dispatchingTargetPacket || deferCorrection(current, packet)
+            is ServerboundClientTickEndPacket ->
+                current.active && !current.awaitingRespawn && current.remoteTickEnds && current.teleport == null
             is ServerboundChatPacket, is ServerboundChatCommandPacket, is ServerboundChatCommandSignedPacket,
             is ServerboundCommandSuggestionPacket -> false
             else -> canControl(packet, modChannels)
@@ -1214,7 +1507,7 @@ object ControlClient : ClientModInitializer {
     fun targetLocked(): Boolean = session?.targetConnection != null
 
     @JvmStatic
-    fun targetContainerLocked(): Boolean = targetLocked() && minecraft.gui.screen() is AbstractContainerScreen<*>
+    fun gameplayActionsLocked(): Boolean = targetLocked() || mirrorInputPaused()
 
     @JvmStatic
     fun viewingMirror(): Boolean = session?.let { current ->
@@ -1243,7 +1536,22 @@ object ControlClient : ClientModInitializer {
     }
 
     @JvmStatic
-    fun movementInputLocked(): Boolean = targetLocked() || session?.mirror?.usingOriginalView == true
+    fun delegatesShulkerPush(entity: Entity): Boolean =
+        session?.takeIf { it.active && !it.awaitingRespawn }?.motion?.player === entity
+
+    @JvmStatic
+    fun movementInputLocked(): Boolean = gameplayActionsLocked() || session?.mirror?.usingOriginalView == true
+
+    @JvmStatic
+    fun mirrorInputPaused(): Boolean = session?.takeIf { !it.active || it.networkPauseAt != null }?.let {
+        val mirror = it.nextMirror?.takeIf(Mirror::isViewing) ?: it.mirror
+        mirror?.isViewing == true && !mirror.usingOriginalView
+    } == true
+
+    @JvmStatic
+    fun pauseMirrorPlayerTick(player: LocalPlayer): Boolean = session?.let {
+        (!it.active || it.networkPauseAt != null) && (it.nextMirror ?: it.mirror)?.listener === player.connection
+    } == true
 
     @JvmStatic
     fun followsRemoteBoat(boat: AbstractBoat): Boolean =
@@ -1312,24 +1620,17 @@ object ControlClient : ClientModInitializer {
     @JvmStatic
     fun leavingMinecraft() {
         val current = session
-        if (current != null || pending?.incoming == true) stop(EndReason.MINECRAFT_CLOSED, showWorld = false)
+        if (current != null || pending?.incoming == true) {
+            stop(EndReason.MINECRAFT_CLOSED, showWorld = false, source = "minecraft_disconnect")
+        }
         if (authenticated) announceAvailability(false)
         current?.mirror?.original?.connection?.disconnect(Component.literal("Disconnected"))
     }
 
     @JvmStatic
-    fun mirrorDisconnected(listener: Any): Boolean {
+    fun mirrorDisconnected(listener: Any, reason: Component): Boolean {
         if (listener !== session?.mirror?.listener) return false
-        stop(EndReason.MIRROR_CLOSED)
-        return true
-    }
-
-    @JvmStatic
-    fun handleLockedKeys(): Boolean {
-        if (!targetLocked()) return false
-        val options = minecraft.options
-        if (options.keyChat.consumeClick()) minecraft.gui.openChatScreen(ChatMethod.MESSAGE)
-        if (options.keyCommand.consumeClick()) minecraft.gui.openChatScreen(ChatMethod.COMMAND)
+        stop(EndReason.MIRROR_CLOSED, source = "mirror_disconnect", debugDetail = reason.string)
         return true
     }
 
@@ -1338,7 +1639,7 @@ object ControlClient : ClientModInitializer {
         if (listener !== session?.mirror?.listener) return false
         when (command) {
             "control" -> openScreenRequested = true
-            "control stop" -> stop()
+            "control stop" -> stop(source = "stop_command")
             else -> return false
         }
         return true
@@ -1360,7 +1661,7 @@ object ControlClient : ClientModInitializer {
     private fun controlInput(stopPressed: Boolean, openPressed: Boolean, sneakPressed: Boolean): Boolean {
         if (minecraft.gui.screen() is KeyBindsScreen) return false
         if (stopPressed && (session != null || pending != null)) {
-            stop()
+            stop(source = "stop_key")
             return true
         }
         if (openPressed && openControlScreen()) {
@@ -1373,7 +1674,7 @@ object ControlClient : ClientModInitializer {
             sneakPresses = 0
         }
         if (++sneakPresses < 3) return false
-        stop()
+        stop(source = "triple_sneak")
         return true
     }
 
@@ -1391,6 +1692,7 @@ object ControlClient : ClientModInitializer {
         val players = availablePlayers.values.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
         val connection = relayConnectionStatus(activeRelay())
         val status = when {
+            current?.networkPauseAt != null -> Component.translatable("control.session.network_paused")
             current?.active == true && current.motion != null -> Component.translatable("control.screen.controlled", current.peer)
             current?.active == true -> Component.translatable("control.screen.controlling", current.peer)
             current != null -> Component.translatable("control.screen.loading", current.peer)
@@ -1505,19 +1807,86 @@ object ControlClient : ClientModInitializer {
         false
     }
 
-    internal fun stopFromScreen() = stop()
+    internal fun stopFromScreen() {
+        val returnToGame = session?.motion != null
+        stop(source = "stop_button")
+        if (returnToGame) minecraft.gui.setScreen(null)
+    }
 
-    private fun stop(reason: EndReason = EndReason.STOPPED, showWorld: Boolean = true, detail: String? = null) {
+    private fun stop(reason: EndReason = EndReason.STOPPED, showWorld: Boolean = true, detail: String? = null,
+                     failure: Throwable? = null, source: String = "client", debugDetail: String? = detail) {
         val id = session?.id ?: pending?.id ?: return
         send("stop", "id" to id, "reason" to reason.wire)
         val message = reason.message()
         detail?.lineSequence()?.firstOrNull()?.take(160)?.takeIf(String::isNotBlank)?.let {
             message.append(" · ").append(it)
         }
-        finish(message, showWorld)
+        finish(message, LogoutCause(source, reason.wire, debugDetail, failure), showWorld)
     }
 
-    private fun finish(reason: Component, showWorld: Boolean = true) {
+    private fun recordLogout(cause: LogoutCause) {
+        val current = session
+        val request = pending
+        val id = current?.id ?: request?.id ?: return
+        val path = logoutLog ?: return
+        if (loggedLogoutId == id) return
+
+        try {
+            val secrets = listOfNotNull(appliedConfig?.token, appliedConfig?.password, relayLogin?.token, relayLogin?.password)
+                .filter(String::isNotEmpty).distinct().sortedByDescending(String::length)
+            fun redact(value: String): String = secrets.fold(value) { result, secret -> result.replace(secret, "<redacted>") }
+
+            val phase = when {
+                current == null -> "request"
+                current.networkPauseAt != null -> "network_recovery"
+                current.transitionAt != null -> "transition"
+                current.awaitingRespawn -> "awaiting_respawn"
+                current.active -> "active"
+                else -> "loading"
+            }
+            val target = current?.targetConnection ?: current?.mirror?.original?.connection
+            val mirror = (current?.nextMirror ?: current?.mirror)?.wire
+            val entry = JsonObject().apply {
+                addProperty("time", Instant.now().toString())
+                addProperty("session", id.toString())
+                addProperty("peer", current?.peer ?: request?.peer)
+                addProperty("role", if (current?.targetConnection != null || request?.incoming == true) "target" else "controller")
+                addProperty("phase", phase)
+                addProperty("source", cause.source)
+                addProperty("reason", redact(cause.reason))
+                cause.detail?.let { addProperty("detail", redact(it)) }
+                cause.failure?.let { addProperty("exception", redact(it.stackTraceToString())) }
+                cause.closeStatus?.let { addProperty("webSocketStatus", it) }
+                target?.let {
+                    addProperty("minecraftConnected", it.isConnected)
+                    it.disconnectionDetails?.reason()?.let { reason -> addProperty("minecraftDisconnect", redact(reason.string)) }
+                }
+                mirror?.let {
+                    addProperty("mirrorConnected", it.isConnected)
+                    it.disconnectionDetails?.reason()?.let { reason -> addProperty("mirrorDisconnect", redact(reason.string)) }
+                }
+                if (current != null) {
+                    addProperty("snapshot", current.snapshot)
+                    addProperty("sentFrames", current.tx)
+                    addProperty("receivedFrames", current.rx)
+                    addProperty("pendingChunks", current.pendingChunks.size)
+                    addProperty("pendingMovementPackets", current.pendingMovement.size)
+                    addProperty("pendingServerPings", current.serverPings.size)
+                    current.teleport?.let { addProperty("teleportId", it.id) }
+                    current.sessionPing?.let { addProperty("sessionPingMs", it / 1_000_000L) }
+                }
+                socket?.pingNanos?.let { addProperty("relayPingMs", it / 1_000_000L) }
+            }
+            Files.createDirectories(path.parent)
+            Files.writeString(path, "$entry\n", CREATE, APPEND)
+            loggedLogoutId = id
+        } catch (error: Exception) {
+            logger.warn("Could not append Control disconnect diagnostics to {}", path, error)
+        }
+    }
+
+    private fun finish(reason: Component, cause: LogoutCause, showWorld: Boolean = true) {
+        recordLogout(cause)
         val previous = session
         val hadRequest = pending != null
         session = null
@@ -1525,25 +1894,8 @@ object ControlClient : ClientModInitializer {
         sendingInvite = false
         sneakPresses = 0
         val motion = previous?.motion
-        if (motion != null && minecraft.player === motion.player && minecraft.level === motion.level) {
-            motion.snapToLatest()
-            replayMining { minecraft.gameMode?.stopDestroyBlock() }
-            val mining = previous.mining
-            val pos = mining.pos
-            if (mining.isHeld && pos != null && motion.player.connection.connection.isConnected) {
-                motion.player.connection.send(ServerboundPlayerActionPacket(
-                    ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, mining.face))
-            }
-            if (motion.player.isSprinting) {
-                motion.player.isSprinting = false
-                if (motion.player.connection.connection.isConnected) {
-                    motion.player.connection.send(ServerboundPlayerCommandPacket(
-                        motion.player, ServerboundPlayerCommandPacket.Action.STOP_SPRINTING))
-                }
-            }
-            KeyMapping.releaseAll()
-            motion.player.connection.send(ServerboundPlayerInputPacket(Input.EMPTY))
-        }
+        if (motion != null) flushServerPingReplies(previous, motion.player.connection)
+        if (previous != null) releaseTargetInput(previous)
         val next = previous?.nextMirror
         previous?.packs?.close()
         next?.close(showWorld && next.isViewing)
@@ -1552,6 +1904,28 @@ object ControlClient : ClientModInitializer {
             val message = if (previous != null) Component.translatable("control.session.ended", reason) else reason
             minecraft.gui.hud.chat.addClientSystemMessage(Component.literal("[Control] ").append(message))
             if (minecraft.player == null || !showWorld) relayNotice = message
+        }
+    }
+
+    private fun releaseTargetInput(current: Session) {
+        val motion = current.motion ?: return
+        if (minecraft.player === motion.player && minecraft.level === motion.level) {
+            motion.snapToLatest()
+            replayMining { minecraft.gameMode?.stopDestroyBlock() }
+            val mining = current.mining
+            val pos = mining.pos
+            if (mining.isHeld && pos != null && motion.player.connection.connection.isConnected) {
+                sendToTarget(motion.player.connection, ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, mining.face))
+            }
+            if (motion.player.isSprinting) {
+                motion.player.isSprinting = false
+                if (motion.player.connection.connection.isConnected) {
+                    sendToTarget(motion.player.connection, ServerboundPlayerCommandPacket(
+                        motion.player, ServerboundPlayerCommandPacket.Action.STOP_SPRINTING))
+                }
+            }
+            sendToTarget(motion.player.connection, ServerboundPlayerInputPacket(Input.EMPTY))
         }
     }
 

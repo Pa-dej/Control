@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::io;
@@ -567,11 +568,21 @@ async fn handle(mut socket: WebSocket, relay: Shared) {
         },
         _ = outbox.wait_for_disconnect() => {
             writing.abort();
-            "outgoing queue is full"
+            "outgoing queue is full".into()
         },
-        result = &mut writing => result.unwrap_or("WebSocket writer stopped unexpectedly"),
+        result = &mut writing => result.unwrap_or(Cow::Borrowed("WebSocket writer stopped unexpectedly")),
     };
-    relay.lock().await.leave(player, generation, reason);
+    relay.lock().await.leave(player, generation, &reason);
+}
+
+fn websocket_failure(operation: &str, error: &axum::Error) -> Cow<'static, str> {
+    let detail: String = error
+        .to_string()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(512)
+        .collect();
+    format!("WebSocket {operation} failed: {detail}").into()
 }
 
 async fn read_socket(
@@ -580,13 +591,13 @@ async fn read_socket(
     outbox: &Outbox,
     relay: &Shared,
     player: Uuid,
-) -> &'static str {
+) -> Cow<'static, str> {
     let mut liveness = interval(Duration::from_secs(1));
     let mut last_activity = Instant::now();
     loop {
         tokio::select! {
             _ = liveness.tick() => {
-                if last_activity.elapsed() > CLIENT_IDLE_TIMEOUT { return "relay heartbeat timed out"; }
+                if last_activity.elapsed() > CLIENT_IDLE_TIMEOUT { return "relay heartbeat timed out".into(); }
             }
             message = reader.next() => {
                 let result = match message {
@@ -595,7 +606,7 @@ async fn read_socket(
                             Ok(command) => {
                                 if matches!(command, Command::Ping) {
                                     if !outbox.send(Message::Text(Utf8Bytes::from_static(r#"{"type":"pong"}"#))) {
-                                        return "could not queue heartbeat response";
+                                        return "could not queue heartbeat response".into();
                                     }
                                     Ok(())
                                 } else {
@@ -615,19 +626,20 @@ async fn read_socket(
                         }
                     },
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(()),
-                    Some(Ok(Message::Close(_))) => return "WebSocket closed",
+                    Some(Ok(Message::Close(Some(frame)))) => return format!("WebSocket closed (code {})", frame.code).into(),
+                    Some(Ok(Message::Close(None))) => return "WebSocket closed without a status code".into(),
                     Some(Err(error)) => {
                         eprintln!("Control WebSocket read error for {player}: {error}");
-                        return "WebSocket read failed";
+                        return websocket_failure("read", &error);
                     }
-                    None => return "WebSocket ended",
-                    _ => return "invalid WebSocket message",
+                    None => return "WebSocket stream ended without a close frame".into(),
+                    _ => return "invalid WebSocket message".into(),
                 };
                 match result {
                     Ok(()) => last_activity = Instant::now(),
                     Err(message) => {
                         if !outbox.send(Message::Text(json!({"type":"error", "message":message}).to_string().into())) {
-                            return "could not queue relay response";
+                            return "could not queue relay response".into();
                         }
                     }
                 }
@@ -640,7 +652,7 @@ async fn write_socket(
     mut writer: SplitSink<WebSocket, Message>,
     mut inbox: mpsc::Receiver<Queued>,
     outbox: Arc<Outbox>,
-) -> &'static str {
+) -> Cow<'static, str> {
     while let Some(first) = inbox.recv().await {
         let mut bytes = first.bytes;
         let sent = timeout(WRITE_TIMEOUT, async {
@@ -663,12 +675,12 @@ async fn write_socket(
             Ok(Ok(())) => (),
             Ok(Err(error)) => {
                 eprintln!("Control WebSocket write error: {error}");
-                return "WebSocket write failed";
+                return websocket_failure("write", &error);
             }
-            Err(_) => return "WebSocket write timed out",
+            Err(_) => return "WebSocket write timed out".into(),
         }
     }
-    "outgoing queue closed"
+    "outgoing queue closed".into()
 }
 
 fn lan_shutdown() -> oneshot::Receiver<()> {
@@ -815,6 +827,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_failure_keeps_the_transport_reason() {
+        let error = axum::Error::new(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "Connection reset (os error 10054)",
+        ));
+        assert_eq!(
+            websocket_failure("read", &error),
+            "WebSocket read failed: Connection reset (os error 10054)"
+        );
+    }
 
     #[test]
     fn both_players_receive_the_stop_reason() {

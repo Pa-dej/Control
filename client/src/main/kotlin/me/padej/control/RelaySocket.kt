@@ -76,7 +76,7 @@ internal fun controlMessage(type: String, vararg fields: Pair<String, Any>): Jso
 internal class RelaySocket : WebSocket.Listener {
     sealed interface Incoming {
         data class Control(val message: JsonObject) : Incoming
-        data class Minecraft(val packet: ByteArray) : Incoming
+        data class Minecraft(val packet: ByteArray, val receivedAt: Long = System.nanoTime()) : Incoming
     }
 
     private val closed = AtomicBoolean()
@@ -100,12 +100,16 @@ internal class RelaySocket : WebSocket.Listener {
         private set
     @Volatile var closeStatus: Int? = null
         private set
+    @Volatile var closeFailure: Throwable? = null
+        private set
     val isClosed get() = closed.get()
 
     fun open(uri: URI, hello: JsonObject) {
         send(hello)
         http(uri).newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5)).buildAsync(uri, this)
-            .whenComplete { _, error -> if (error != null) close("Relay connection failed: ${relayNetworkFailure(error)}") }
+            .whenComplete { _, error ->
+                if (error != null) close("Relay connection failed: ${relayNetworkFailure(error)}", failure = error)
+            }
     }
 
     override fun onOpen(webSocket: WebSocket) {
@@ -160,14 +164,17 @@ internal class RelaySocket : WebSocket.Listener {
     }
 
     @Synchronized
-    fun next(): Incoming? = incoming.pollFirst()?.also {
-        incomingSize -= incomingSizeOf(it)
+    fun next(allowMinecraft: Boolean): Incoming? {
+        if (!allowMinecraft && incoming.peekFirst() is Incoming.Minecraft) return null
+        val message = incoming.pollFirst() ?: return null
+        incomingSize -= incomingSizeOf(message)
         if (readsPaused && incoming.size <= RECEIVE_HIGH_WATER_MESSAGES / 2 &&
             incomingSize <= RECEIVE_HIGH_WATER_BYTES / 2) {
             readsPaused = false
             lastReceivedAt = System.nanoTime()
             if (!closed.get()) socket?.request(1)
         }
+        return message
     }
 
     @Synchronized
@@ -206,7 +213,7 @@ internal class RelaySocket : WebSocket.Listener {
         sent.orTimeout(SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS).whenCompleteAsync { _, error ->
             synchronized(this) {
                 writing = false
-                if (error != null) close("Relay send failed: ${relayNetworkFailure(error)}") else writeNext()
+                if (error != null) close("Relay send failed: ${relayNetworkFailure(error)}", failure = error) else writeNext()
             }
         }
     }
@@ -246,8 +253,8 @@ internal class RelaySocket : WebSocket.Listener {
             try {
                 val message = JsonParser.parseString(text.toString()).asJsonObject
                 if (message.get("type")?.asString == "pong") recordPong() else receive(Incoming.Control(message))
-            } catch (_: RuntimeException) {
-                close("Invalid relay text message")
+            } catch (error: RuntimeException) {
+                close("Invalid relay text message", failure = error)
             }
             text.setLength(0)
         }
@@ -275,7 +282,7 @@ internal class RelaySocket : WebSocket.Listener {
     override fun onError(webSocket: WebSocket, error: Throwable) {
         if (isClosed) return
         LogUtils.getLogger().debug("Relay WebSocket failed while receiving", error)
-        close("Relay receive failed: ${relayNetworkFailure(error)}")
+        close("Relay receive failed: ${relayNetworkFailure(error)}", failure = error)
     }
 
     override fun onClose(webSocket: WebSocket, statusCode: Int, reason: String): CompletionStage<*>? {
@@ -284,10 +291,11 @@ internal class RelaySocket : WebSocket.Listener {
     }
 
     @Synchronized
-    fun close(reason: String = "Relay disconnected", status: Int? = null) {
+    fun close(reason: String = "Relay disconnected", status: Int? = null, failure: Throwable? = null) {
         if (closed.get()) return
         closeReason = reason
         closeStatus = status
+        closeFailure = failure
         closed.set(true)
         heartbeat?.cancel(false)
         heartbeat = null

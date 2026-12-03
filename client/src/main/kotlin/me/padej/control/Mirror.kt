@@ -1,6 +1,7 @@
 package me.padej.control
 
 import com.mojang.authlib.GameProfile
+import io.netty.bootstrap.Bootstrap
 import io.netty.bootstrap.ServerBootstrap
 import io.netty.channel.Channel
 import io.netty.channel.ChannelInboundHandlerAdapter
@@ -25,6 +26,9 @@ import net.minecraft.network.Connection
 import net.minecraft.network.ConnectionProtocol
 import net.minecraft.network.chat.Component
 import net.minecraft.network.protocol.Packet
+import net.minecraft.network.protocol.PacketFlow
+import net.minecraft.network.protocol.common.ClientboundPingPacket
+import net.minecraft.network.protocol.common.ServerboundPongPacket
 import net.minecraft.network.protocol.game.ClientGamePacketListener
 import net.minecraft.network.protocol.game.ClientboundBossEventPacket
 import net.minecraft.network.protocol.game.ClientboundLoginPacket
@@ -77,8 +81,22 @@ internal class Mirror(
                     channel.pipeline().addLast(ChannelInboundHandlerAdapter())
                 }
             }).bind(LocalAddress.ANY).syncUninterruptibly().channel()
+        var localChannel: Channel? = null
         try {
-            wire = Connection.connectToLocalServer(host.localAddress())
+            val connection = Connection(PacketFlow.CLIENTBOUND)
+            val connected = Bootstrap().group(loop.eventLoopGroup()).channel(loop.channelCls())
+                .handler(object : ChannelInitializer<Channel>() {
+                    override fun initChannel(channel: Channel) {
+                        Connection.configureInMemoryPipeline(channel.pipeline(), PacketFlow.CLIENTBOUND)
+                        connection.configurePacketHandler(channel.pipeline())
+                    }
+                }).connect(host.localAddress())
+            val client = connected.channel()
+            localChannel = client
+            connected.syncUninterruptibly()
+            // LocalChannel can complete the connect future before dispatching channelActive.
+            client.eventLoop().submit { check(connection.isConnected) { "Mirror channel is not active" } }.syncUninterruptibly()
+            wire = connection
             (wire as ChannelInfoHolder).fabric_getPendingChannelsNames(ConnectionProtocol.PLAY)
                 .addAll(channels)
             listener = ClientPacketListener(minecraft, wire, cookie)
@@ -88,6 +106,7 @@ internal class Mirror(
             wire.setupInboundProtocol(packets.clientbound, listener)
             wire.setupOutboundProtocol(packets.serverbound)
         } catch (error: Exception) {
+            localChannel?.close()
             host.close()
             throw error
         }
@@ -125,6 +144,9 @@ internal class Mirror(
             handlingPacket = null
         }
     }
+
+    fun isServerPingReply(reply: ServerboundPongPacket): Boolean =
+        (handlingPacket as? ClientboundPingPacket)?.id == reply.id
 
     fun isCorrectionReply(reply: Packet<*>): Boolean = when (handlingPacket) {
         is ClientboundMoveVehiclePacket -> reply is ServerboundMoveVehiclePacket
