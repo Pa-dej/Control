@@ -1,3 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 240" width="900" height="240">
+  <style>
+    .fold { animation: unfold 5.8s ease-in-out infinite }
+    @keyframes unfold {
+      0%, 100% { transform: scaleY(.56) skewX(0deg) }
+      50% { transform: scaleY(1) skewX(12deg) }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .fold { animation: none }
+    }
+  </style>
+  <g fill="#A97BFF" opacity="1">
+    <g transform="translate(345 120)">
+      <path opacity=".24" d="M0 0 -152 55 -108 7Z"/>
+      <path opacity=".56" d="M0 0 -108 7 -133 -26Z"/>
+      <g class="fold">
+        <path opacity=".85" d="M0 0 -108 7 -288 -81Z"/>
+        <path opacity=".38" d="M-108 7 -214 11 -288 -81Z"/>
+        <path opacity=".65" d="M-108 7 -152 55 -214 11Z"/>
+      </g>
+    </g>
+    <g transform="translate(555 120) scale(-1 1)">
+      <path opacity=".24" d="M0 0 -152 55 -108 7Z"/>
+      <path opacity=".56" d="M0 0 -108 7 -133 -26Z"/>
+      <g class="fold">
+        <path opacity=".85" d="M0 0 -108 7 -288 -81Z"/>
+        <path opacity=".38" d="M-108 7 -214 11 -288 -81Z"/>
+        <path opacity=".65" d="M-108 7 -152 55 -214 11Z"/>
+      </g>
+    </g>
+  </g>
   <path fill="#A97BFF" transform="translate(450 120) scale(.195 -.195) translate(-266 -196)" d="M339 445C360 466 388 476 420 476C452 476 480 466 501 445C522 424 532 396 532 364C532 332 522 304 501 283C480 262 452 252 420 252C389 252 357 263 336 286L221 224C223 215 224 206 224 196C224 186 223 177 221 168L336 106C357 129 389 140 420 140C452 140 480 130 501 109C522 88 532 60 532 28C532 -4 522 -32 501 -53C480 -74 452 -84 420 -84C388 -84 360 -74 339 -53C318 -32 308 -4 308 28C308 38 309 47 311 56L196 118C175 95 143 84 112 84C80 84 52 94 31 115C10 136 0 164 0 196C0 228 10 256 31 277C52 298 80 308 112 308C143 308 175 297 196 274L311 336C309 345 308 354 308 364C308 396 318 424 339 445Z"/>
 </svg>
