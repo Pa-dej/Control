@@ -1,20 +1,15 @@
-# Control
-
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/control-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/control-light.svg">
-    <img src="assets/readme/control-light.svg" alt="Control lets two Minecraft players share control of one character" width="900">
-  </picture>
+  <a href="assets/readme/control-light.svg#gh-light-mode-only"><img src="assets/readme/control-light.svg" alt="Control by PADEJ_ — Share control of a Minecraft character" width="900"></a>
+  <a href="assets/readme/control-dark.svg#gh-dark-mode-only"><img src="assets/readme/control-dark.svg" alt="Control by PADEJ_ — Share control of a Minecraft character" width="900"></a>
 </div>
 
-Control is a client-side Fabric mod for Minecraft 26.2 that lets a friend take the controls of your character. Once you accept their request, they see your world through your camera and play with your in-game permissions.
+Control is a client-side Fabric mod for Minecraft 26.2 that lets you hand control of your character to a friend. They see the world through your camera and play with your in-game permissions.
 
 [Relay setup](docs/README.md#set-up-a-relay) · [Local testing](docs/README.md#run-two-clients-locally) · [Troubleshooting](docs/README.md#check-the-connection)
 
 ## Features
 
-- Send a request from the main menu or a world without leaving your current game.
+- Request control from the main menu or while playing in another world.
 - Play in single-player worlds or on servers in Survival, Creative, Adventure, and Spectator modes.
 - Keep the session open across dimension changes and respawns.
 - Host a relay inside Minecraft on a trusted LAN or VPN, or run a standalone relay.
@@ -45,7 +40,7 @@ To build the JAR from source, install JDK 25 and Rust with Cargo on your `PATH`.
 ./client/gradlew -p client assemble
 ```
 
-The mod JAR in `client/build/libs/` includes the relay for the operating system and architecture that built it.
+The mod JAR in `client/build/libs/` bundles a relay for the operating system and CPU architecture of the build machine.
 
 ### Connect over a trusted LAN or VPN
 
