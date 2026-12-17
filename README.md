@@ -1,6 +1,5 @@
 <div align="center">
-  <a href="assets/readme/control-light.svg#gh-light-mode-only"><img src="assets/readme/control-light.svg" alt="Control by PADEJ_ — Share control of a Minecraft character" width="900"></a>
-  <a href="assets/readme/control-dark.svg#gh-dark-mode-only"><img src="assets/readme/control-dark.svg" alt="Control by PADEJ_ — Share control of a Minecraft character" width="900"></a>
+  <img src="assets/readme/control.svg" alt="Control by PADEJ_ — Share control of a Minecraft character" width="900">
 </div>
 
 Control is a client-side Fabric mod for Minecraft 26.2 that lets you hand control of your character to a friend. They see the world through your camera and play with your in-game permissions.

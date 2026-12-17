@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="240" viewBox="0 0 900 240" role="img" aria-labelledby="title">
+  <title id="title">Control by PADEJ_</title>
+  <style>
+    .left, .right {
+      transform-origin: 179px 138px;
+      animation: left 5.8s ease-in-out infinite;
+    }
+    .right { animation-name: right }
+    @keyframes left {
+      0%, 100% { transform: none }
+      47% { transform: rotate(-6deg) translateX(-5px) }
+    }
+    @keyframes right {
+      0%, 100% { transform: none }
+      47% { transform: rotate(6deg) translateX(5px) }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .left, .right { animation: none }
+    }
+    @media (prefers-color-scheme: dark) {
+      .byline { fill: #A97BFF }
+      .project { fill: #F3F6FC }
+      .summary { fill: #B8C8DB }
+    }
+  </style>
+  <g transform="translate(33 0)" fill="#A97BFF">
+    <polygon points="66,164 183,132 285,166 151,206" opacity=".27"/>
+    <g class="left">
+      <polygon points="10,74 168,26 183,132 151,206" opacity=".24"/>
+      <polygon points="10,74 124,121 66,164" opacity=".51"/>
+    </g>
+    <g class="right">
+      <polygon points="168,26 339,78 151,206 183,132" opacity=".26"/>
+      <polygon points="168,26 339,78 252,112" opacity=".67"/>
+    </g>
+    <svg x="133" y="70" width="78" height="78" viewBox="0 -476 532 560">
+      <path transform="scale(1 -1)" d="M339 445C360 466 388 476 420 476C452 476 480 466 501 445C522 424 532 396 532 364C532 332 522 304 501 283C480 262 452 252 420 252C389 252 357 263 336 286L221 224C223 215 224 206 224 196C224 186 223 177 221 168L336 106C357 129 389 140 420 140C452 140 480 130 501 109C522 88 532 60 532 28C532 -4 522 -32 501 -53C480 -74 452 -84 420 -84C388 -84 360 -74 339 -53C318 -32 308 -4 308 28C308 38 309 47 311 56L196 118C175 95 143 84 112 84C80 84 52 94 31 115C10 136 0 164 0 196C0 228 10 256 31 277C52 298 80 308 112 308C143 308 175 297 196 274L311 336C309 345 308 354 308 364C308 396 318 424 339 445Z"/>
+    </svg>
+  </g>
+  <text class="byline" x="438" y="69" fill="#6832B6" font-family="ui-monospace, Consolas, monospace" font-size="15" font-weight="600" letter-spacing="2.2">PADEJ_</text>
+  <g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+    <text class="project" x="436" y="126" fill="#1C2934" font-size="55" font-weight="900">Control</text>
+    <text class="summary" x="438" y="163" fill="#4F6072" font-size="21" font-weight="600">Share control of a Minecraft character</text>
+  </g>
+</svg>
