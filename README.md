@@ -2,9 +2,9 @@
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/origami-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/origami-light.svg">
-    <img src="assets/readme/origami-light.svg" alt="Control lets two Minecraft players share control of one character" width="900">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/control-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/control-light.svg">
+    <img src="assets/readme/control-light.svg" alt="Control lets two Minecraft players share control of one character" width="900">
   </picture>
 </div>
 
